@@ -358,6 +358,68 @@ static void setup_log(void)
  * it is, instead of the process just vanishing. Module offsets rather than
  * names, because a release carries no symbols; the build's .pdb resolves
  * them. */
+/* Saves from 1.1.1 and earlier were signed with an all-zero XboxSignatureKey.
+ * Now that the port uses the real one the game would call them damaged, so
+ * each "Saved Games" file whose signature verifies under the zero key is
+ * re-signed with the real key (the old file is kept beside it as .zerokey).
+ * The game signs the file minus its last 512 bytes and stores the 20-byte
+ * HMAC-SHA1 at the start of them. A file that doesn't verify is left alone. */
+VOID __stdcall xbox_XcHMAC(const UCHAR *Key, ULONG KeyLength, const UCHAR *Data1, ULONG Data1Length,
+                           const UCHAR *Data2, ULONG Data2Length, UCHAR *Digest);
+
+static void resign_zero_key_saves(const unsigned char key[16])
+{
+    static const unsigned char zero[16];
+    char root[MAX_PATH], pat[MAX_PATH], path[MAX_PATH], bak[MAX_PATH];
+    const char *env = getenv("RECOMP_SAVE_DIR");
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+
+    if (env && *env)
+        snprintf(root, sizeof root, "%s\\UDATA\\56550034", env);
+    else if (getenv("LOCALAPPDATA"))
+        snprintf(root, sizeof root, "%s\\xboxrecomp\\UDATA\\56550034", getenv("LOCALAPPDATA"));
+    else
+        return;
+    snprintf(pat, sizeof pat, "%s\\*", root);
+    h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        FILE *f;
+        unsigned char *d, mac[20];
+        long n;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.')
+            continue;
+        snprintf(path, sizeof path, "%s\\%s\\Saved Games", root, fd.cFileName);
+        if (!(f = fopen(path, "rb")))
+            continue;
+        fseek(f, 0, SEEK_END);
+        n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        d = (n > 532 && n < (16 << 20)) ? malloc((size_t)n) : NULL;
+        if (d && fread(d, 1, (size_t)n, f) == (size_t)n) {
+            fclose(f);
+            f = NULL;
+            xbox_XcHMAC(zero, 16, d, (ULONG)(n - 512), NULL, 0, mac);
+            if (!memcmp(mac, d + n - 512, 20)) {
+                snprintf(bak, sizeof bak, "%s.zerokey", path);
+                CopyFileA(path, bak, TRUE);
+                xbox_XcHMAC(key, 16, d, (ULONG)(n - 512), NULL, 0, d + n - 512);
+                if ((f = fopen(path, "r+b"))) {
+                    fseek(f, n - 512, SEEK_SET);
+                    fwrite(d + n - 512, 1, 20, f);
+                    fprintf(stderr, "[save] re-signed %s with the title key\n", fd.cFileName);
+                }
+            }
+        }
+        if (f)
+            fclose(f);
+        free(d);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
 static LONG WINAPI crash_filter(PEXCEPTION_POINTERS ep)
 {
     static LONG once;
@@ -448,10 +510,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         _putenv_s("RECOMP_MKB", g_settings.keyboard_mouse ? "1" : "0");
     /* The game reads widescreen from the console's video flags (XGetVideoFlags). */
     /* The logo movies are skipped by not being there (kernel_file.c). */
-    /* AHT's logos are Eurocom's and Vivendi Universal Games' (NVUGlogo); the Spyro and Crash attract
-     * movies (n/p spyro, n/p crash) stay. RECOMP_HIDE_FILES=none keeps them for test runs. */
+    /* AHT's logos are Eurocom's and Vivendi Universal Games' (NVUGlogo), plus Sierra's (psierra) on the
+     * European disc only (issue #6). The Spyro and Crash attract movies (n/p spyro, n/p crash) stay.
+     * RECOMP_HIDE_FILES=none keeps them for test runs. */
     if (!getenv("RECOMP_HIDE_FILES") && g_settings.skip_intros)
-        _putenv_s("RECOMP_HIDE_FILES", "eurocom.xmv;NVUGlogo.xmv");
+        _putenv_s("RECOMP_HIDE_FILES", "eurocom.xmv;NVUGlogo.xmv;psierra.xmv");
     if (!getenv("RECOMP_VIDEO_FLAGS"))
         _putenv_s("RECOMP_VIDEO_FLAGS", g_settings.widescreen ? "1" : "0");
     /* Audio init waits on the APU, and nothing is shown without the pushbuffer executor and its window. */
@@ -608,6 +671,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     /* Step 5: Initialize kernel bridge (thunk table in Xbox memory) */
     printf("Initializing kernel bridge...\n");
     xbox_kernel_bridge_init();
+
+    /* The save-signing key a retail kernel derives for this title, read from
+     * xemu running the US disc. The European disc's certificate carries the
+     * same signature key, so it's the same for both. With it, saves move
+     * between the port and a real Xbox (or xemu) in both directions; without
+     * it the port signs with zeros and the console calls its saves damaged.
+     *
+     * Saves made by 1.1.1 and earlier were signed with zeros; they're
+     * re-signed here before the game looks at them. */
+    {
+        static const unsigned char key[16] = {
+            0xef, 0xa0, 0x23, 0x87, 0xb3, 0x4c, 0xea, 0x19,
+            0xd4, 0xd6, 0x3d, 0x2f, 0xa3, 0xe9, 0x44, 0xfd,
+        };
+        xbox_set_signature_key(key);
+        resign_zero_key_saves(key);
+    }
 
 #ifdef AHT_EU
     /* The game turns the console language into its own through a table of
