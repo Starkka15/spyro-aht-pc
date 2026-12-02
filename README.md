@@ -9,6 +9,9 @@ emulator.
 > point to build on (features, fixes, polish), not a finished or maintained product. If
 > you feel up to it, feel free to continue the work; forks and pull requests are welcome.
 
+> **Issues are on hold.** I've seen the open issues and they will be worked on,
+> but I'm working on another project at the moment.
+
 **This repository contains none of the game.** You need your own copy of
 Spyro: A Hero's Tail for the original Xbox (title VU-052), either release:
 
